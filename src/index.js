@@ -6,11 +6,14 @@
  * 
  * Parameter Format: "ACTION:AZ"
  * - ACTION: ADD or DELETE
- * - AZ: US_WEST_A, US_WEST_B, or US_WEST_C (maps to us-west-2a, us-west-2b, us-west-2c)
+ * - AZ: Any valid AWS availability zone (e.g., us-west-2a, eu-west-1b, ap-southeast-2c)
+ *       OR just a letter (e.g., a, b, c) which will use the configured AWS_REGION
  * 
  * Examples:
- * - "ADD:US_WEST_A" - Adds a read replica in us-west-2a
- * - "DELETE:US_WEST_B" - Deletes a read replica from us-west-2b
+ * - "ADD:us-west-2a" - Adds a read replica in us-west-2a
+ * - "ADD:a" - Adds a read replica in {AWS_REGION}a (e.g., us-west-2a)
+ * - "DELETE:eu-central-1b" - Deletes a read replica from eu-central-1b
+ * - "DELETE:b" - Deletes a read replica from {AWS_REGION}b
  * 
  * Trigger: SNS from Parameter Store changes or direct invocation
  */
@@ -44,7 +47,10 @@ const neptune = new NeptuneClient({ region: AWS_REGION });
 
 /**
  * Parse parameter value to extract action and availability zone
- * Expected format: "ACTION:AZ" (e.g., "ADD:US_WEST_A" or "DELETE:US_WEST_B")
+ * Expected format: "ACTION:AZ" 
+ * AZ can be:
+ *   - Full AZ name: "ADD:us-west-2a", "ADD:eu-west-1b", "ADD:ap-southeast-2c"
+ *   - Letter only (uses AWS_REGION): "ADD:a", "ADD:b", "ADD:c"
  */
 function parseParameterValue(parameterValue) {
   if (!parameterValue || typeof parameterValue !== 'string') {
@@ -54,31 +60,28 @@ function parseParameterValue(parameterValue) {
   const parts = parameterValue.trim().split(':');
   
   if (parts.length !== 2) {
-    throw new Error(`Invalid parameter value format: ${parameterValue}. Expected format: "ACTION:AZ" (e.g., "ADD:US_WEST_A")`);
+    throw new Error(`Invalid parameter value format: ${parameterValue}. Expected format: "ACTION:AZ" (e.g., "ADD:us-west-2a" or "ADD:a")`);
   }
 
   const action = parts[0].toUpperCase();
-  const azShorthand = parts[1].toUpperCase();
+  let azInput = parts[1].trim();
 
   // Validate action
   if (action !== 'ADD' && action !== 'DELETE') {
     throw new Error(`Invalid action: ${action}. Must be either ADD or DELETE`);
   }
 
-  // Map shorthand to full AZ name
-  const azMap = {
-    'US_WEST_A': 'us-west-2a',
-    'US_WEST_B': 'us-west-2b',
-    'US_WEST_C': 'us-west-2c',
-    'US_WEST_2A': 'us-west-2a',
-    'US_WEST_2B': 'us-west-2b',
-    'US_WEST_2C': 'us-west-2c'
-  };
+  let availabilityZone;
 
-  const availabilityZone = azMap[azShorthand];
-
-  if (!availabilityZone) {
-    throw new Error(`Invalid availability zone: ${azShorthand}. Valid values: US_WEST_A, US_WEST_B, US_WEST_C`);
+  // If it's a single letter (a-z), append to AWS_REGION
+  if (azInput.match(/^[a-z]$/i)) {
+    availabilityZone = `${AWS_REGION}${azInput.toLowerCase()}`;
+    console.log(`Parsed AZ: "${azInput}" -> "${availabilityZone}" (using AWS_REGION: ${AWS_REGION})`);
+  } 
+  // Otherwise, use it as-is (assume it's a valid full AZ name)
+  else {
+    availabilityZone = azInput.toLowerCase();
+    console.log(`Parsed AZ: "${azInput}" -> "${availabilityZone}" (using as-is)`);
   }
 
   return { action, availabilityZone };
@@ -93,7 +96,7 @@ exports.handler = async (event) => {
 
   try {
     // Parse parameter value to get action and AZ
-    let parameterValue = 'ADD:US_WEST_A'; // default
+    let parameterValue = 'ADD:a'; // default
     let triggerSource = 'direct';
     
     if (event.Records && event.Records[0] && event.Records[0].Sns) {
