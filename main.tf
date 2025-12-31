@@ -70,7 +70,7 @@ module "neptune_autoscale_sumo" {
 # SSM Parameter for triggering Neptune auto-scale
 resource "aws_ssm_parameter" "neptune_autoscale_trigger" {
   name        = "/mrad/neptune-autoscale/trigger-${var.suffix}"
-  description = "Parameter to trigger Neptune auto-scaling Lambda. Change value to invoke."
+  description = "Parameter to trigger Neptune auto-scaling Lambda. Format: 'ACTION:AZ' (e.g., 'ADD:US_WEST_A' or 'DELETE:US_WEST_B')"
   type        = "String"
   value       = "idle"
   
