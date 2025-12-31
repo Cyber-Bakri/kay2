@@ -1,25 +1,8 @@
 {
   "name": "neptune-autoscale",
   "version": "1.0.0",
-  "description": "AWS Lambda function to automatically scale Neptune read replicas when only one exists",
-  "main": "index.js",
-  "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
-  },
-  "keywords": [
-    "aws",
-    "lambda",
-    "neptune",
-    "autoscaling",
-    "database"
-  ],
-  "author": "PGE DevOps Team",
-  "license": "UNLICENSED",
   "dependencies": {
     "@aws-sdk/client-neptune": "^3.500.0"
-  },
-  "engines": {
-    "node": ">=20.x"
   }
 }
 
