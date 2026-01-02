@@ -1,23 +1,3 @@
-/**
- * Neptune Auto-Scaling Lambda
- * 
- * This Lambda function automatically manages Neptune read replicas based on explicit parameter values.
- * It can ADD or DELETE read replicas in specific availability zones.
- * 
- * Parameter Format: "ACTION:AZ"
- * - ACTION: ADD or DELETE
- * - AZ: Any valid AWS availability zone (e.g., us-west-2a, eu-west-1b, ap-southeast-2c)
- *       OR just a letter (e.g., a, b, c) which will use the configured AWS_REGION
- * 
- * Examples:
- * - "ADD:us-west-2a" - Adds a read replica in us-west-2a
- * - "ADD:a" - Adds a read replica in {AWS_REGION}a (e.g., us-west-2a)
- * - "DELETE:eu-central-1b" - Deletes a read replica from eu-central-1b
- * - "DELETE:b" - Deletes a read replica from {AWS_REGION}b
- * 
- * Trigger: SNS from Parameter Store changes or direct invocation
- */
-
 const { 
   NeptuneClient, 
   DescribeDBClustersCommand,
@@ -26,7 +6,11 @@ const {
   DeleteDBInstanceCommand
 } = require('@aws-sdk/client-neptune');
 
-// Validate required environment variables
+const { 
+  SSMClient,
+  GetParameterCommand
+} = require('@aws-sdk/client-ssm');
+
 const requiredEnvVars = ['NODE_ENV', 'CLUSTER_IDENTIFIER_PREFIX', 'INSTANCE_CLASS'];
 const missingVars = requiredEnvVars.filter(varName => !process.env[varName]);
 
@@ -34,24 +18,16 @@ if (missingVars.length > 0) {
   throw new Error(`Missing required environment variables: ${missingVars.join(', ')}`);
 }
 
-// Environment variables
-const AWS_REGION = process.env.AWS_REGION || 'us-west-2'; // Default region is acceptable
+const AWS_REGION = process.env.AWS_REGION || 'us-west-2';
 const CLUSTER_IDENTIFIER_PREFIX = process.env.CLUSTER_IDENTIFIER_PREFIX;
 const INSTANCE_CLASS = process.env.INSTANCE_CLASS;
 const ENVIRONMENT = process.env.NODE_ENV;
-const SUFFIX = process.env.SUFFIX || ''; // Suffix can be optional
-const PREFIX = process.env.PREFIX || 'mrad'; // Prefix has reasonable default
+const SUFFIX = process.env.SUFFIX || '';
+const PREFIX = process.env.PREFIX || 'mrad';
 
-// Initialize Neptune client
 const neptune = new NeptuneClient({ region: AWS_REGION });
+const ssm = new SSMClient({ region: AWS_REGION });
 
-/**
- * Parse parameter value to extract action and availability zone
- * Expected format: "ACTION:AZ" 
- * AZ can be:
- *   - Full AZ name: "ADD:us-west-2a", "ADD:eu-west-1b", "ADD:ap-southeast-2c"
- *   - Letter only (uses AWS_REGION): "ADD:a", "ADD:b", "ADD:c"
- */
 function parseParameterValue(parameterValue) {
   if (!parameterValue || typeof parameterValue !== 'string') {
     throw new Error('Invalid parameter value format');
@@ -66,20 +42,16 @@ function parseParameterValue(parameterValue) {
   const action = parts[0].toUpperCase();
   let azInput = parts[1].trim();
 
-  // Validate action
   if (action !== 'ADD' && action !== 'DELETE') {
     throw new Error(`Invalid action: ${action}. Must be either ADD or DELETE`);
   }
 
   let availabilityZone;
 
-  // If it's a single letter (a-z), append to AWS_REGION
   if (azInput.match(/^[a-z]$/i)) {
     availabilityZone = `${AWS_REGION}${azInput.toLowerCase()}`;
     console.log(`Parsed AZ: "${azInput}" -> "${availabilityZone}" (using AWS_REGION: ${AWS_REGION})`);
-  } 
-  // Otherwise, use it as-is (assume it's a valid full AZ name)
-  else {
+  } else {
     availabilityZone = azInput.toLowerCase();
     console.log(`Parsed AZ: "${azInput}" -> "${availabilityZone}" (using as-is)`);
   }
@@ -87,39 +59,58 @@ function parseParameterValue(parameterValue) {
   return { action, availabilityZone };
 }
 
-/**
- * Main Lambda handler
- */
 exports.handler = async (event) => {
   console.log('Neptune Auto-Scaling Lambda triggered');
   console.log('Event:', JSON.stringify(event, null, 2));
 
   try {
-    // Parse parameter value to get action and AZ
-    let parameterValue = 'ADD:a'; // default
+    let parameterValue = 'ADD:a';
     let triggerSource = 'direct';
     
-    if (event.Records && event.Records[0] && event.Records[0].Sns) {
-      const snsMessage = JSON.parse(event.Records[0].Sns.Message);
-      console.log('SNS Message:', JSON.stringify(snsMessage, null, 2));
+    if (event.source === 'aws.ssm' && event['detail-type'] === 'Parameter Store Change') {
+      console.log('EventBridge Parameter Store Change event detected');
       
-      // Extract parameter value from SNS message
-      if (snsMessage.detail && snsMessage.detail.name) {
-        parameterValue = snsMessage.detail.description || snsMessage.newValue || parameterValue;
+      if (event.detail && event.detail.name) {
+        const paramName = event.detail.name;
+        const operation = event.detail.operation;
+        
+        console.log(`Parameter: ${paramName}`);
+        console.log(`Operation: ${operation}`);
+        
+        try {
+          console.log(`Fetching parameter value from SSM: ${paramName}`);
+          const getParamCommand = new GetParameterCommand({ Name: paramName });
+          const paramResponse = await ssm.send(getParamCommand);
+          parameterValue = paramResponse.Parameter.Value;
+          console.log(`Retrieved parameter value: ${parameterValue}`);
+        } catch (ssmError) {
+          console.error('Error fetching parameter from SSM:', ssmError);
+          console.log('Warning: Could not fetch parameter value. Using default.');
+        }
       }
-      triggerSource = 'parameter-store';
+      triggerSource = 'parameter-store-eventbridge';
     } else if (event.parameterValue) {
-      // Direct invocation with parameter value
       parameterValue = event.parameterValue;
+      triggerSource = 'direct';
     }
 
+    console.log(`Trigger source: ${triggerSource}`);
     console.log(`Parameter value: ${parameterValue}`);
 
-    // Parse the parameter value: format is "ACTION:AZ" (e.g., "ADD:US_WEST_A" or "DELETE:US_WEST_B")
+    if (!parameterValue || parameterValue.toLowerCase() === 'idle' || parameterValue.trim() === '') {
+      console.log('Parameter value is idle or empty. No action taken.');
+      return {
+        statusCode: 200,
+        body: JSON.stringify({ 
+          message: 'Parameter value is idle. No action taken.',
+          parameterValue: parameterValue
+        })
+      };
+    }
+
     const { action, availabilityZone } = parseParameterValue(parameterValue);
     console.log(`Parsed action: ${action}, Availability Zone: ${availabilityZone}`);
 
-    // Get the active Neptune cluster
     const cluster = await getActiveNeptuneCluster();
     
     if (!cluster) {
@@ -132,24 +123,24 @@ exports.handler = async (event) => {
 
     console.log(`Found active cluster: ${cluster.DBClusterIdentifier}`);
 
-    // Get cluster instances
     const instances = await getClusterInstances(cluster.DBClusterIdentifier);
     
-    // Count read-only replicas
+    const suffix = SUFFIX || ENVIRONMENT;
+    const instancePattern = new RegExp(`^${PREFIX}${suffix}\\d+$`, 'i');
+    
     const readReplicas = instances.filter(instance => 
       instance.DBInstanceIdentifier !== cluster.DBClusterIdentifier &&
       !instance.DBInstanceIdentifier.includes('writer') &&
-      (instance.DBInstanceIdentifier.includes('reader') || 
-       instance.DBInstanceIdentifier.match(/dev\d+$/) ||
-       instance.DBInstanceIdentifier.match(/predev\d+$/))
+      instancePattern.test(instance.DBInstanceIdentifier)
     );
+    
+    console.log(`Looking for instances matching pattern: ${PREFIX}${suffix}XX`);
 
     console.log(`Cluster: ${cluster.DBClusterIdentifier}`);
     console.log(`Total instances: ${instances.length}`);
     console.log(`Read replicas: ${readReplicas.length}`);
     console.log('Read replica instances:', readReplicas.map(r => r.DBInstanceIdentifier));
 
-    // Execute the action
     if (action === 'ADD') {
       console.log(`Adding read replica to availability zone: ${availabilityZone}`);
       await addReadReplica(cluster, readReplicas, availabilityZone);
@@ -200,15 +191,11 @@ exports.handler = async (event) => {
   }
 };
 
-/**
- * Get the active Neptune cluster based on environment
- */
 async function getActiveNeptuneCluster() {
   try {
     const command = new DescribeDBClustersCommand({});
     const response = await neptune.send(command);
     
-    // Filter clusters by environment/prefix
     const clusters = response.DBClusters.filter(cluster => 
       cluster.DBClusterIdentifier.includes(CLUSTER_IDENTIFIER_PREFIX) &&
       cluster.Status === 'available'
@@ -218,18 +205,21 @@ async function getActiveNeptuneCluster() {
       return null;
     }
 
-    // Return the first matching cluster (or implement logic to select specific env)
-    if (ENVIRONMENT === 'dev') {
-      return clusters.find(c => c.DBClusterIdentifier.includes('-dev')) || clusters[0];
-    } else if (ENVIRONMENT === 'qa') {
-      return clusters.find(c => c.DBClusterIdentifier.includes('-predev')) || clusters[0];
-    } else if (ENVIRONMENT === 'prod') {
-      return clusters.find(c => 
-        !c.DBClusterIdentifier.includes('-dev') && 
-        !c.DBClusterIdentifier.includes('-predev')
-      ) || clusters[0];
+    const suffix = SUFFIX || ENVIRONMENT;
+    const expectedClusterId = `${CLUSTER_IDENTIFIER_PREFIX}-${suffix}`;
+    
+    console.log(`Looking for cluster: ${expectedClusterId}`);
+    
+    const matchingCluster = clusters.find(c => 
+      c.DBClusterIdentifier.toLowerCase() === expectedClusterId.toLowerCase()
+    );
+    
+    if (matchingCluster) {
+      console.log(`Found exact match: ${matchingCluster.DBClusterIdentifier}`);
+      return matchingCluster;
     }
-
+    
+    console.log(`No exact match found, using first available: ${clusters[0].DBClusterIdentifier}`);
     return clusters[0];
   } catch (error) {
     console.error('Error getting Neptune clusters:', error);
@@ -237,9 +227,6 @@ async function getActiveNeptuneCluster() {
   }
 }
 
-/**
- * Get all instances for a specific cluster
- */
 async function getClusterInstances(clusterIdentifier) {
   try {
     const command = new DescribeDBInstancesCommand({
@@ -259,9 +246,6 @@ async function getClusterInstances(clusterIdentifier) {
   }
 }
 
-/**
- * Add a new read replica to the cluster
- */
 async function addReadReplica(cluster, existingReplicas, targetAZ) {
   try {
     console.log('Starting replica creation process...');
@@ -269,7 +253,18 @@ async function addReadReplica(cluster, existingReplicas, targetAZ) {
     console.log(`Existing replicas: ${existingReplicas.length}`);
     console.log(`Target AZ: ${targetAZ}`);
     
-    // Determine the next replica number
+    const replicasInTargetAZ = existingReplicas.filter(r => 
+      r.AvailabilityZone && r.AvailabilityZone.toLowerCase() === targetAZ.toLowerCase()
+    );
+    
+    if (replicasInTargetAZ.length > 0) {
+      console.log(`WARNING: ${replicasInTargetAZ.length} replica(s) already exist in ${targetAZ}:`);
+      replicasInTargetAZ.forEach(r => {
+        console.log(`  - ${r.DBInstanceIdentifier} (${r.DBInstanceStatus})`);
+      });
+      console.log('Proceeding with creation anyway...');
+    }
+    
     const replicaNumbers = existingReplicas
       .map(r => {
         const match = r.DBInstanceIdentifier.match(/(\d+)$/);
@@ -281,22 +276,16 @@ async function addReadReplica(cluster, existingReplicas, targetAZ) {
       ? Math.max(...replicaNumbers) + 1 
       : existingReplicas.length + 1;
 
-    // Generate instance identifier based on cluster naming pattern
     let newInstanceId;
-    if (cluster.DBClusterIdentifier.includes('-dev')) {
-      newInstanceId = `engagedev${String(nextNumber).padStart(2, '0')}`;
-    } else if (cluster.DBClusterIdentifier.includes('-predev')) {
-      newInstanceId = `engagepredev${String(nextNumber).padStart(2, '0')}`;
-    } else {
-      // Production - use reader pattern
-      newInstanceId = `${cluster.DBClusterIdentifier}-reader-${nextNumber}`;
-    }
+    const suffix = SUFFIX || ENVIRONMENT;
+    newInstanceId = `${PREFIX}${suffix}${String(nextNumber).padStart(2, '0')}`;
+    
+    console.log(`Generated instance ID using pattern: ${PREFIX}${suffix}XX -> ${newInstanceId}`);
 
     console.log(`Creating new read replica: ${newInstanceId}`);
     console.log(`Instance class: ${INSTANCE_CLASS}`);
     console.log(`Availability Zone: ${targetAZ}`);
 
-    // Prepare CreateDBInstance command
     const createParams = {
       DBInstanceIdentifier: newInstanceId,
       DBInstanceClass: INSTANCE_CLASS,
@@ -320,7 +309,7 @@ async function addReadReplica(cluster, existingReplicas, targetAZ) {
     console.log('Sending CreateDBInstance command to Neptune...');
     const response = await neptune.send(createCommand);
     
-    console.log(`✅ Successfully created read replica: ${newInstanceId}`);
+    console.log(`Successfully created read replica: ${newInstanceId}`);
     console.log('New instance details:', JSON.stringify({
       DBInstanceIdentifier: response.DBInstance.DBInstanceIdentifier,
       DBInstanceClass: response.DBInstance.DBInstanceClass,
@@ -331,12 +320,11 @@ async function addReadReplica(cluster, existingReplicas, targetAZ) {
 
     return response.DBInstance;
   } catch (error) {
-    console.error('❌ Error creating read replica:', error);
+    console.error('Error creating read replica:', error);
     console.error('Error name:', error.name);
     console.error('Error message:', error.message);
     console.error('Error code:', error.$metadata?.httpStatusCode);
     
-    // Log specific permission errors
     if (error.name === 'AccessDeniedException' || error.message?.includes('not authorized')) {
       console.error('PERMISSION ERROR: Lambda does not have permission to create Neptune instances');
       console.error('Required permission: rds:CreateDBInstance');
@@ -346,9 +334,6 @@ async function addReadReplica(cluster, existingReplicas, targetAZ) {
   }
 }
 
-/**
- * Delete a read replica from the cluster in the specified availability zone
- */
 async function deleteReadReplica(cluster, existingReplicas, targetAZ) {
   try {
     console.log('Starting replica deletion process...');
@@ -356,7 +341,6 @@ async function deleteReadReplica(cluster, existingReplicas, targetAZ) {
     console.log(`Existing replicas: ${existingReplicas.length}`);
     console.log(`Target AZ: ${targetAZ}`);
     
-    // Find replicas in the target AZ
     const replicasInTargetAZ = existingReplicas.filter(r => r.AvailabilityZone === targetAZ);
     
     if (replicasInTargetAZ.length === 0) {
@@ -366,25 +350,22 @@ async function deleteReadReplica(cluster, existingReplicas, targetAZ) {
     console.log(`Found ${replicasInTargetAZ.length} replica(s) in ${targetAZ}:`, 
       replicasInTargetAZ.map(r => r.DBInstanceIdentifier));
 
-    // Check if we have at least 2 replicas total before deleting
     if (existingReplicas.length <= 1) {
       throw new Error(`Cannot delete replica: cluster only has ${existingReplicas.length} read replica(s). Minimum of 1 required.`);
     }
 
-    // Select the replica to delete (prefer newest one - highest number)
     const replicaToDelete = replicasInTargetAZ.sort((a, b) => {
       const numA = parseInt(a.DBInstanceIdentifier.match(/(\d+)$/)?.[1] || '0');
       const numB = parseInt(b.DBInstanceIdentifier.match(/(\d+)$/)?.[1] || '0');
-      return numB - numA; // Sort descending
+      return numB - numA;
     })[0];
 
     const instanceId = replicaToDelete.DBInstanceIdentifier;
     console.log(`Deleting read replica: ${instanceId} from AZ: ${targetAZ}`);
 
-    // Prepare DeleteDBInstance command
     const deleteParams = {
       DBInstanceIdentifier: instanceId,
-      SkipFinalSnapshot: true // For read replicas, snapshots are not required
+      SkipFinalSnapshot: true
     };
 
     console.log('DeleteDBInstance parameters:', JSON.stringify(deleteParams, null, 2));
@@ -394,7 +375,7 @@ async function deleteReadReplica(cluster, existingReplicas, targetAZ) {
     console.log('Sending DeleteDBInstance command to Neptune...');
     const response = await neptune.send(deleteCommand);
     
-    console.log(`✅ Successfully initiated deletion of read replica: ${instanceId}`);
+    console.log(`Successfully initiated deletion of read replica: ${instanceId}`);
     console.log('Deleted instance details:', JSON.stringify({
       DBInstanceIdentifier: response.DBInstance.DBInstanceIdentifier,
       DBInstanceStatus: response.DBInstance.DBInstanceStatus,
@@ -404,12 +385,11 @@ async function deleteReadReplica(cluster, existingReplicas, targetAZ) {
 
     return response.DBInstance;
   } catch (error) {
-    console.error('❌ Error deleting read replica:', error);
+    console.error('Error deleting read replica:', error);
     console.error('Error name:', error.name);
     console.error('Error message:', error.message);
     console.error('Error code:', error.$metadata?.httpStatusCode);
     
-    // Log specific permission errors
     if (error.name === 'AccessDeniedException' || error.message?.includes('not authorized')) {
       console.error('PERMISSION ERROR: Lambda does not have permission to delete Neptune instances');
       console.error('Required permission: rds:DeleteDBInstance');
@@ -418,4 +398,3 @@ async function deleteReadReplica(cluster, existingReplicas, targetAZ) {
     throw error;
   }
 }
-
