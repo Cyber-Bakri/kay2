@@ -22,18 +22,19 @@ module "neptune_autoscale_lambda" {
   environment_variables = {
     "kms_key_arn" : null,
     "variables" : {
-      LOG_LEVEL                   = local.account_num == "990878119577" ? "DEBUG" : "INFO"
-      NODE_ENV                    = local.node_env
-      SUFFIX                      = local.suffix
-      PREFIX                      = local.prefix
-      SHORT_NAME                  = local.short_name
-      CLUSTER_IDENTIFIER_PREFIX   = "engage-neptune"
-      INSTANCE_CLASS              = "db.r6g.large"
+      # Core Lambda variables
+      NODE_ENV                  = local.node_env
+      SUFFIX                    = local.suffix
+      PREFIX                    = local.prefix
+      CLUSTER_IDENTIFIER_PREFIX = "${local.prefix}-neptune"
+      INSTANCE_CLASS            = "db.r6g.large"
+      
+      # OpenTelemetry and SumoLogic configuration (used by Lambda layers)
       AWS_LAMBDA_EXEC_WRAPPER     = "/opt/otel-handler"
       OTEL_TRACES_SAMPLER         = "always_on"
       OTEL_SERVICE_NAME           = local.lambda_name
       SUMO_OTLP_HTTP_ENDPOINT_URL = local.sumologic_endpoint
-      OTEL_RESOURCE_ATTRIBUTES    = "application=${local.short_name},deployment.environment=${local.suffix},cloud.account.id=${local.account_num}"
+      OTEL_RESOURCE_ATTRIBUTES    = "application=neptune-autoscale,deployment.environment=${local.suffix},cloud.account.id=${local.account_num}"
     }
   }
 
@@ -70,9 +71,10 @@ module "neptune_autoscale_sumo" {
 # SSM Parameter for triggering Neptune auto-scale
 resource "aws_ssm_parameter" "neptune_autoscale_trigger" {
   name        = "/mrad/neptune-autoscale/trigger-${var.suffix}"
-  description = "Parameter to trigger Neptune auto-scaling Lambda. Format: 'ACTION:AZ' (e.g., 'ADD:US_WEST_A' or 'DELETE:US_WEST_B')"
+  description = "Neptune auto-scaling trigger. Format: 'ACTION:AZ' (e.g., 'ADD:us-west-2a' or 'ADD:a')"
   type        = "String"
   value       = "idle"
+  tier        = "Advanced"  # Required for EventBridge notifications
   
   tags = merge(var.tags, {
     Purpose = "Neptune Auto-Scale Trigger"
@@ -83,12 +85,6 @@ resource "aws_ssm_parameter" "neptune_autoscale_trigger" {
   }
 }
 
-# SNS Topic for Parameter Store events
-resource "aws_sns_topic" "neptune_parameter_topic" {
-  name = "neptune-autoscale-parameter-topic-${var.suffix}"
-  tags = var.tags
-}
-
 # CloudWatch Event Rule for Parameter Store changes
 resource "aws_cloudwatch_event_rule" "parameter_change" {
   name        = "neptune-autoscale-parameter-change-${var.suffix}"
@@ -97,54 +93,34 @@ resource "aws_cloudwatch_event_rule" "parameter_change" {
   event_pattern = jsonencode({
     source      = ["aws.ssm"]
     detail-type = ["Parameter Store Change"]
+    resources   = [
+      "arn:aws:ssm:us-west-2:${local.account_num}:parameter/mrad/neptune-autoscale/trigger-${var.suffix}"
+    ]
     detail = {
-      name        = [aws_ssm_parameter.neptune_autoscale_trigger.name]
-      operation   = ["Update"]
+      operation = [
+        "Create",
+        "Update",
+        "Delete",
+        "LabelParameterVersion"
+      ]
     }
   })
 
   tags = var.tags
 }
 
-# EventBridge target to publish to SNS
-resource "aws_cloudwatch_event_target" "parameter_to_sns" {
-  rule      = aws_cloudwatch_event_rule.parameter_change.name
-  target_id = "SendToSNS"
-  arn       = aws_sns_topic.neptune_parameter_topic.arn
-}
-
-# SNS subscription to invoke Lambda
-resource "aws_sns_topic_subscription" "neptune_lambda_sub" {
-  topic_arn = aws_sns_topic.neptune_parameter_topic.arn
-  protocol  = "lambda"
-  endpoint  = module.neptune_autoscale_lambda.lambda_arn
-}
-
-# Allow SNS to invoke Lambda
-resource "aws_lambda_permission" "allow_sns_invoke_neptune" {
-  statement_id  = "AllowExecutionFromSNS"
+# Lambda permission to allow EventBridge to invoke Lambda directly
+resource "aws_lambda_permission" "allow_eventbridge_invoke" {
+  statement_id  = "AllowExecutionFromEventBridge"
   action        = "lambda:InvokeFunction"
   function_name = local.lambda_name
-  principal     = "sns.amazonaws.com"
-  source_arn    = aws_sns_topic.neptune_parameter_topic.arn
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.parameter_change.arn
 }
 
-# SNS Topic Policy to allow EventBridge to publish
-resource "aws_sns_topic_policy" "neptune_parameter_policy" {
-  arn = aws_sns_topic.neptune_parameter_topic.arn
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Effect = "Allow"
-        Principal = {
-          Service = "events.amazonaws.com"
-        }
-        Action   = "SNS:Publish"
-        Resource = aws_sns_topic.neptune_parameter_topic.arn
-      }
-    ]
-  })
+# EventBridge target to invoke Lambda directly
+resource "aws_cloudwatch_event_target" "invoke_lambda" {
+  rule      = aws_cloudwatch_event_rule.parameter_change.name
+  target_id = "InvokeLambda"
+  arn       = module.neptune_autoscale_lambda.lambda_arn
 }
-
